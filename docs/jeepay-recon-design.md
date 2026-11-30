@@ -96,14 +96,149 @@
 
 ### 3.2 六张对账表
 
-| 表 | 职责 | 关键点 |
+| 表 | 一行代表什么 | 写入时机 | 量级 |
+|---|---|---|---|
+| `recon_account` | 一个对账账号（PID） | 后台配置 | 10 行以内 |
+| `recon_bill_batch` | 一次跑批任务 | 每次建批次 | 每天 1 行 |
+| `recon_bill_detail` | 支付宝账单里的一行 | 解析时 | 每天约 1,000 行 |
+| `recon_order_mark` | 一笔本地单的覆盖状态 | 匹配时 | 每天约 1,000 行 |
+| `recon_diff` | 一条差异工单 | 匹配/复核时 | 每天几条到几十条 |
+| `recon_error` | 一次处理动作 | 处理时 | 每次 1 行 |
+
+#### 3.2.1 `recon_account` — 对账账号
+
+| 字段 | 类型 | 说明 |
 |---|---|---|
-| `recon_account` | 哪些商户/PID 要下账单 | 运行配置，支持启停 |
-| `recon_bill_batch` | 一次下载+解析+匹配任务 | 唯一键 `(mch_no, pid, bill_type, bill_date, run_no)` |
-| `recon_bill_detail` | 标准化后的账单行 | 唯一键 `(batch_id, row_hash)`，保留原始行 |
-| `recon_order_mark` | 本地单是否被账单覆盖 | 主键 `(order_id, order_type)`，避免大表 join |
-| `recon_diff` | 差异工单 | 唯一键 `diff_key`，跨日存活 |
-| `recon_error` | 处理流水 | N:1，记录每次动作 |
+| `id` | BIGINT | 主键 |
+| `mch_no` | VARCHAR(64) | 平台商户号 |
+| `pid` | VARCHAR(32) | 支付宝收款账号（PID） |
+| `bill_app_id` | VARCHAR(64) | 用于下载账单的应用 appId |
+| `bill_types` | VARCHAR(64) | 需要下载的账单类型，默认 `trade` |
+| `enabled` | TINYINT | 1 启用 0 停用 |
+| `last_success_at` | DATETIME(3) | 最后一次下载成功时间 |
+| `last_error` | VARCHAR(512) | 最后一次失败原因 |
+| `created_at` / `updated_at` | TIMESTAMP(3) | — |
+
+索引：`UNIQUE(mch_no, pid)`、`KEY(enabled)`。
+
+#### 3.2.2 `recon_bill_batch` — 账单批次
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | BIGINT | 主键 |
+| `mch_no` / `pid` | VARCHAR | 归属 |
+| `bill_type` | VARCHAR(20) | `trade` |
+| `bill_date` | DATE | 账期 |
+| `run_no` | INT | 第几次跑，默认 1 |
+| `state` | TINYINT | 0 待下载 1 下载中 2 已下载 3 解析中 4 已解析 5 匹配中 6 完成 7 空账单 8 失败 9 可疑 |
+| `file_name` / `file_path` | VARCHAR | 原始文件 |
+| `file_md5` / `file_size` | CHAR(32) / BIGINT | 防重复下载、防篡改 |
+| `url_expire_at` | DATETIME(3) | 下载链接过期时间（30 秒） |
+| `row_count` | INT | 解析出的明细行数 |
+| `trade_count` / `trade_amount` | INT / BIGINT | 支付笔数、金额（分） |
+| `refund_count` / `refund_amount` | INT / BIGINT | 退款笔数、金额（分） |
+| `error_code` / `error_msg` | VARCHAR | 渠道错误码 |
+| `retry_count` / `next_retry_at` | INT / DATETIME(3) | 重试控制 |
+| `lock_owner` / `lock_time` | VARCHAR(64) / DATETIME(3) | 多实例抢占 |
+| `started_at` / `finished_at` | DATETIME(3) | 耗时统计 |
+| `created_at` / `updated_at` | TIMESTAMP(3) | — |
+
+索引：`UNIQUE(mch_no, pid, bill_type, bill_date, run_no)`、`KEY(state, next_retry_at)`、`KEY(mch_no, bill_date)`。
+
+#### 3.2.3 `recon_bill_detail` — 账单明细
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | BIGINT | 主键 |
+| `batch_id` | BIGINT | 所属批次 |
+| `mch_no` / `pid` / `bill_date` | — | 冗余，便于按商户查询 |
+| `row_no` | INT | 文件内行号，便于定位 |
+| `biz_type` | TINYINT | 1 电卡 2 预付费 0 未知 |
+| `biz_type_source` | TINYINT | 1 订单前缀 2 本地订单 3 未知 |
+| `channel_txn_no` | VARCHAR(64) | 支付宝交易号 |
+| `platform_txn_no` | VARCHAR(64) | 账单“商户订单号”= 平台支付单号 |
+| `channel_refund_no` | VARCHAR(64) | 退款批次号 = 平台退款单号 |
+| `origin_channel_txn_no` | VARCHAR(64) | 退款行对应的原交易号（若账单提供） |
+| `amount` | BIGINT | 订单金额，分，保留符号 |
+| `receipt_amount` | BIGINT | 商家实收，分 |
+| `fee_amount` | BIGINT | 服务费，分 |
+| `amount_raw` | VARCHAR(32) | 原始金额字符串 |
+| `status_code` / `status_raw` | TINYINT / VARCHAR(64) | 标准状态 + 原文 |
+| `trade_time` / `finish_time` | DATETIME(3) | 创建时间 / 完成时间 |
+| `row_hash` | CHAR(64) | 关键字段 + 原始行哈希 |
+| `match_state` | TINYINT | 0 待匹配 1 已匹配 2 金额不符 3 单号不符 4 重复行 5 未知类型 6 本地无单 |
+| `matched_order_id` | VARCHAR(64) | 匹配到的支付单/退款单 |
+| `raw_json` | JSON | 原始行键值 |
+| `created_at` | TIMESTAMP(3) | — |
+
+索引：`UNIQUE(batch_id, row_hash)`、`KEY(batch_id, match_state)`、`KEY(platform_txn_no)`、`KEY(channel_txn_no)`、`KEY(channel_refund_no)`。
+
+#### 3.2.4 `recon_order_mark` — 本地单覆盖标记
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `order_id` | VARCHAR(64) | 支付单号 / 退款单号 |
+| `order_type` | TINYINT | 1 支付 2 退款 |
+| `mch_no` / `pid` | VARCHAR | 归属 |
+| `match_result` | TINYINT | 1 已匹配 2 有差异 3 已判定为平台单边 |
+| `first_batch_id` / `last_batch_id` | BIGINT | 首次 / 最近一次覆盖批次 |
+| `bill_date` | DATE | 账期 |
+| `created_at` / `updated_at` | TIMESTAMP(3) | — |
+
+主键：`(order_id, order_type)`；索引：`KEY(match_result, bill_date)`、`KEY(mch_no, bill_date)`。
+
+**为什么需要 `match_result=3`**：平台单边判定后写入标记，下次扫描不会再把它当候选，避免每天重复判定。
+
+#### 3.2.5 `recon_diff` — 差异工单
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | BIGINT | 主键 |
+| `diff_key` | CHAR(64) | 哈希（账期+商户+渠道+业务类型+业务键），唯一 |
+| `settle_date` | DATE | 账期，不是跑批日 |
+| `mch_no` / `pid` | VARCHAR | 归属 |
+| `biz_type` | TINYINT | 1 电卡 2 预付费 0 未知 |
+| `match_result` | TINYINT | 1 已匹配（仅金额/状态差异）2 渠道单边 3 平台单边 |
+| `diff_type` | TINYINT | 1 金额 2 状态 3 重复 4 未知类型 5 汇总不平 6 单号不一致 |
+| `state` | TINYINT | 0 待处理 1 存疑 2 处理中 3 已自动修复 4 已人工处理 5 已忽略 6 自动关闭 |
+| `severity` | TINYINT | 1 P0 2 P1 3 P2 |
+| `channel_txn_no` / `platform_txn_no` / `channel_refund_no` | VARCHAR | 业务键，空侧存空串 |
+| `origin_platform_txn_no` | VARCHAR(64) | 退款挂原支付单 |
+| `platform_amount` / `channel_amount` | BIGINT | 分，正数 |
+| `diff_amount` | BIGINT | 渠道 − 平台，带符号 |
+| `fund_impact` | BIGINT | 渠道净额 − 平台净额，正长款负短款 |
+| `platform_status` / `channel_status` | TINYINT | 标准状态码 |
+| `match_rule` | TINYINT | 1 渠道单号 2 平台单号 3 商户单号 4 金额+时间 5 人工 |
+| `first_batch_id` / `last_batch_id` | BIGINT | 首次 / 最近确认批次 |
+| `occurrences` | INT | 被重复发现次数 |
+| `first_seen_at` / `last_seen_at` | DATETIME(3) | 首次发现 / 最近确认 |
+| `next_check_at` / `check_count` | DATETIME(3) / INT | 存疑复查控制 |
+| `owner_type` | TINYINT | 1 平台 2 业务线 3 双方 |
+| `due_at` | DATETIME(3) | 超期时间（P0+3d / P1+7d / P2+15d） |
+| `notified_at` / `notify_count` / `overdue_notified_at` | — | 通知控制 |
+| `biz_feedback` | TINYINT | 0 未反馈 1 确认 2 异议 |
+| `biz_feedback_at` / `biz_feedback_remark` | — | 反馈留痕 |
+| `owner` / `remark` / `resolved_at` | — | 处理信息 |
+| `version` | INT | 乐观锁 |
+| `created_at` / `updated_at` | TIMESTAMP(3) | — |
+
+索引：`UNIQUE(diff_key)`、`KEY(settle_date, pid, state)`、`KEY(state, next_check_at)`、`KEY(platform_txn_no)`、`KEY(channel_txn_no)`、`KEY(mch_no, settle_date)`、`KEY(biz_feedback, settle_date)`、`KEY(owner_type, due_at)`。
+
+#### 3.2.6 `recon_error` — 处理流水
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | BIGINT | 主键 |
+| `diff_id` | BIGINT | 关联差异 |
+| `action` | TINYINT | 1 补单 2 退款 3 修正 4 转人工 5 忽略 6 重开 7 复查 8 业务线确认 9 业务线异议 10 通知 |
+| `action_source` | TINYINT | 1 系统 2 人工 |
+| `result` | TINYINT | 0 执行中 1 成功 2 失败 |
+| `before_state` / `after_state` | VARCHAR(128) | 状态快照 |
+| `operator` | VARCHAR(64) | `system` 或用户名 |
+| `remark` | VARCHAR(1024) | 说明 |
+| `created_at` | TIMESTAMP(3) | — |
+
+索引：`KEY(diff_id, created_at)`、`KEY(created_at)`。
 
 **为什么拆六张**：
 
@@ -146,39 +281,175 @@
 
 ---
 
-## 4. 主流程（七阶段）
+## 4. 主流程
 
-| 阶段 | 输入 | 输出 | 幂等键 | 失败处理 |
-|---|---|---|---|---|
-| 1 建批次 | 账号 × 账单日 | 批次（待下载） | `(mch, pid, 类型, 日期, run_no)` | 重复跳过 |
-| 2 下载 | 批次 | 文件 + MD5 | 批次状态 CAS | 重取 URL、退避重试 |
-| 3 解析 | 文件 | 标准化明细 | `(batch_id, row_hash)` | 整批回滚 |
-| 4 校验 | 明细 + 汇总 | 批次统计 | 批次状态 | 标可疑，人工确认 |
-| 5 匹配 | 明细 + 本地单 | 明细结论 + 标记 | 标记主键 | 单行失败不影响整批 |
-| 6 差异 | 匹配结论 | 工单 | `diff_key` | upsert，不重复建单 |
-| 7 复核 | 历史未关闭差异 | 关闭 / 升级 | 差异状态机 | 每日一次 |
+### 4.0 八阶段总览
 
-### 4.1 下载
+| 阶段 | 时间 | 做什么 | 写哪张表 |
+|---|---|---|---|
+| 0 准备 | 09:20 | 枚举账号，建当日批次 | `batch` insert |
+| 1 抢占 | 09:20 | 多实例抢批次 | `batch` update |
+| 2 下载 | 09:21 | 取链接、下载、存文件 | `batch` update |
+| 3 解析 | 09:22 | 解压、解析、批量入库 | `detail` insert |
+| 4 校验 | 09:23 | 汇总表 vs 明细 | `batch` update |
+| 5 匹配 | 09:25 | 支付/退款匹配、汇总、上限 | `detail` update、`mark` upsert |
+| 6 差异 | 匹配后 | diff_key upsert、定级、通知 | `diff` upsert、`error` insert |
+| 7 复核 | 10:00 | 历史差异重判、关闭/升级 | `diff` update、`error` insert |
+| 8 日报 | 10:30 | 汇总推送 | 只读 |
 
-- 拿到 30 秒有效链接后**立刻下载**，不要先落库再异步下。
-- HTTP 超时设短（10～20 秒），失败重取地址，不重用过期链接。
-- 文件落 OSS 或本地盘，DB 只存路径 + MD5 + 大小。
+### 4.1 阶段 0：准备与建批次
 
-### 4.2 解析
+1. 调度触发，读 `recon_account`（`enabled=1`），得到商户、PID、下载用 appId。
+2. 账单日取 T-1；对每个账号 × 每个 `bill_type` 生成候选。
+3. 查该账号该日最大 `run_no`：
+   - 无记录 → 插批次，`state=0`，`run_no=1`
+   - 有记录且 `state ∈ (6,7)` → 跳过（已完成或空账单）
+   - 有记录且 `state ∈ (0,1,2,3,4,5)` → 跳过（在跑或待跑）
+   - 有记录且 `state=8` 且未到重试时间 → 跳过，交给阶段 1
+   - 有记录且 `state=9` → 跳过，等人工
+4. 12:00 仍未完成 → 告警“今日对账未完成”。
 
-- 动态表头映射，不按列下标。
-- 官方文档写明商家可在后台设置账单的**语言和包含字段**——所以列不固定，甚至可能是英文表头。解析器要做列名别名映射，缺必需列直接失败，不静默。
-- 探测编码（UTF-8 BOM → GB18030），两种都失败整批失败并保留原文件。
-- 用真正的 CSV 解析库，不要 `split`。
-- 金额 `BigDecimal` → 分，禁止 `double`。
-- 未知业务类型保留，不丢行。
-- 行哈希去重靠 DB 唯一键，不靠内存集合。
+**写表**：`batch` insert。唯一键冲突说明别的实例已建，忽略。
+**失败**：数据库异常 → 本轮结束，下一轮重来（无副作用）。
 
-### 4.3 汇总交叉校验
+### 4.2 阶段 1：抢占
 
-用渠道自己的**汇总表**校验明细笔数和金额。不一致 → 批次标 `SUSPECT`，人工确认。
+1. 捞候选：`state ∈ (0,8)`，`next_retry_at` 为空或已到，按 id 升序，每次 20 条。
+2. 逐条 CAS：条件是 id 匹配、状态仍是待下载/失败、锁为空或锁已超 10 分钟；更新为 `state=1`、写入实例标识与加锁时间、首次启动时间、`retry_count+1`。
+3. 影响行数 = 1 才继续；= 0 说明被别的实例抢走，跳过。
+4. 进程崩溃 → 10 分钟后锁过期，可被重新抢占。
 
-这是发现“解析错列”最有效的控制点，比任何单元测试都直接。
+**为什么先抢再干**：`@Scheduled` 在每个实例都会触发，不抢就会重复下载、重复解析。
+
+### 4.3 阶段 2：下载
+
+1. 调账单下载地址接口（`bill_type=trade`，`bill_date`）。
+2. 按错误码分支（见 8.1）：
+   - 空账单 → `state=7`，结束
+   - 账单未生成 → `state=8`，30 分钟后重试
+   - 限流 → `state=8`，1 分钟后重试
+   - 配置错误 → `state=8`，不重试，直接告警
+3. 记录 `url_expire_at`（30 秒，留 5 秒余量）。
+4. 流式下载到临时文件，连接 5 秒、读取 20 秒。
+5. 校验：HTTP 200、大小 > 0、ZIP 魔数。
+6. 计算 MD5；与同账号同日已有批次比对，相同标记“重复文件”（仍继续，幂等）。
+7. 上传 OSS 或本地目录，写 `file_path`、`file_md5`、`file_size`。
+8. `state=2`（已下载）。
+
+**失败**：链接过期或网络错 → 回到第 1 步重取，最多 3 次；仍失败 → `state=8` + 退避。
+
+### 4.4 阶段 3：解析
+
+1. 解压到临时目录。
+2. 定位明细文件：文件名含“明细”优先，否则取最大的 CSV。
+3. 探测编码：UTF-8(BOM) → GB18030；都失败 → 整批失败。
+4. 定位表头：第一个包含“支付宝交易号”的行。
+5. 列名映射（中英文别名）+ 必需列校验；缺列 → `state=9` + 告警，不继续。
+6. 流式逐行：
+   - 跳过空行、`#` 开头的说明行、合计行
+   - 金额 `BigDecimal` → 分
+   - 业务类型映射（交易/退款/其他）
+   - 计算 `row_hash`
+   - 每 1,000 行批量 insert（唯一键去重）
+7. 解析结束：校验“解析行数 = 插入行数 + 重复行数”，不等则整批失败。
+8. 写 `row_count`、`trade_count`、`trade_amount`、`refund_count`、`refund_amount`。
+9. `state=4`（已解析）。
+
+**失败**：任何异常 → 按 `batch_id` 删除明细，`state=8`。不允许留半成品。
+
+### 4.5 阶段 4：校验
+
+1. 读汇总 CSV，按关键词取交易笔数/金额、退款笔数/金额（不写死列下标）。
+2. 与阶段 3 的统计比对。
+3. 一致 → `state=5`（进入匹配）。
+4. 不一致 → `state=9`（可疑）+ 告警 + 保留原文件。宁可人工确认，不可带病匹配。
+5. 明细 0 行 → `state=7`（空账单）。
+
+**为什么用渠道自己的汇总表**：这是发现“解析错列”最有效的控制点，比任何单元测试都直接。
+
+### 4.6 阶段 5：匹配
+
+1. 按批次取待匹配明细，每批 500 条。
+2. 支付行判定顺序：
+   1. 按 `platform_txn_no`（账单商户订单号 = 支付单号）查支付单
+   2. 查不到 → 按 `channel_txn_no` 兜底
+   3. 仍查不到 → 本地无单（渠道单边候选）
+   4. 金额不等 → 金额不符
+   5. 渠道单号不一致 → 单号不符
+   6. 本地 `ING` → 状态不符（可补单候选）
+   7. 本地 `CLOSED/FAIL` → 晚到支付
+   8. 本地 `SUCCESS/REFUND` → 已匹配
+3. 回填 `biz_type`：从支付单 `mch_order_no` 取前缀 `DK/YY`；本地无单则 `UNKNOWN`。
+4. 更新明细 `match_state`、`matched_order_id`，并 upsert 覆盖标记。
+5. 退款行判定：按 `channel_refund_no`（退款批次号 = 退款单号）查退款单 → 无单 / 金额不符 / 支付单号不符 / 本地 `ING` / 本地 `FAIL` / 已匹配。
+6. 汇总校验：对本批涉及的每个支付单，比对退款合计、笔数、上限。
+7. 重复检测：同渠道交易号多行；同平台单号对应多个交易号。
+8. `state=6`（完成）。
+
+**失败**：单行异常记录到明细后继续，不中断整批。
+
+### 4.7 阶段 6：差异
+
+1. 收集本批异常结论（明细非“已匹配”、汇总不平、重复）。
+2. 按类型计算 `diff_key`（组成见 6.4）。
+3. upsert：已存在则 `occurrences+1`、更新 `last_seen_at`、`last_batch_id`；不存在则插入，按级别设 `due_at`。
+4. 已关闭（`state=6`）又出现 → 重新打开，写流水。
+5. 通知：P0 即时，其余进日报；同一差异 24 小时内只通知一次。
+6. 写 `recon_error`（动作=通知，来源=系统）。
+
+### 4.8 阶段 7：复核
+
+1. 取 `state ∈ (0,1,2)` 且 `last_seen_at` 早于今天。
+2. 逐条重判：
+   - 平台单边：本地单是否已成功、是否已被覆盖
+   - 渠道单边：本地是否已补单（标记存在）
+   - 金额/状态/汇总：本地字段是否已修正
+3. 已解决 → `state=6`（自动关闭），写流水。
+4. 未解决 → `occurrences+1`、`check_count+1`、`next_check_at=+1 天`；超 `due_at` → 升级通知。
+5. 存疑到期（`next_check_at ≤ now`）→ 复查；仍无法判定 → 转人工。
+
+**为什么必须有这一步**：没有它，差异表只增不减，运营永远清不完。
+
+### 4.9 阶段 8：日报
+
+1. 汇总：批次完成率、账单笔数与金额、差异数（按类型/级别）、未闭环、超期、覆盖率。
+2. 推送日报。正常日只发一条，异常日单独告警。
+
+### 4.10 状态机
+
+```text
+批次
+0 待下载 → 1 下载中 → 2 已下载 → 3 解析中 → 4 已解析 → 5 匹配中 → 6 完成
+     ↘ 7 空账单（终态）
+     ↘ 8 失败（可重试，重新抢占）
+     ↘ 9 可疑（人工确认后才能继续）
+
+差异
+0 待处理 → 1 存疑 → 2 处理中 → 3 已自动修复 / 4 已人工处理
+                                ↘ 5 已忽略
+0/1/2 → 6 自动关闭（复核发现已解决）
+6 → 0（关闭后又出现，重新打开）
+```
+
+### 4.11 事务边界
+
+- 解析：每 1,000 行分批提交；失败按 `batch_id` 清理。
+- 匹配：单行事务（明细 + 标记），两者必须一致。
+- 差异：单条 upsert 事务；通知异步，不进事务。
+- 不做“整批一个大事务”：大文件会长时间持锁、undo 过大。
+
+### 4.12 失败演练
+
+| 场景 | 现象 | 处理 |
+|---|---|---|
+| 断网 | 下载失败 | 退避重试，`state=8` |
+| 链接过期 | 403/410 | 重取地址，最多 3 次 |
+| 文件损坏 | 解压失败 | 整批失败，保留原文件 |
+| 表头缺列 | 校验失败 | `state=9`，告警 |
+| 解析中断 | 进程挂 | 锁过期后重跑，先清该批明细 |
+| 匹配异常 | 单行报错 | 记录并继续 |
+| 通知失败 | 钉钉 500 | 重试，不阻塞 |
+| 人工重跑 | 点击重跑 | 新 `run_no`，旧批次保留 |
 
 ---
 
