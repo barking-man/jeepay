@@ -128,6 +128,7 @@
 索引：`UNIQUE(mch_no, pid)`、`KEY(enabled)`。
 
 #### 3.2.2 `recon_bill_batch` — 账单批次
+平台商户号、渠道商户号、账单类型、账期、状态、重试次数
 
 | 字段 | 类型 | 中文注释 |
 |---|---|---|
@@ -152,18 +153,15 @@
 | `error_msg` | VARCHAR(512) | 渠道错误描述 |
 | `retry_count` | INT | 已执行次数 |
 | `next_retry_at` | DATETIME(3) | 下次可重试时间 |
-| `lock_owner` | VARCHAR(64) | 持有者标识：主机:进程:启动时间:线程名 |
-| `lock_time` | DATETIME(3) | 最后一次心跳时间，用于判断锁是否过期 |
-| `lock_version` | INT | 抢占代数，每次抢占 +1，写路径的 fencing token |
-| `recover_count` | INT | 崩溃接管次数，超过 3 次转失败 |
 | `started_at` | DATETIME(3) | 首次开始执行时间 |
 | `finished_at` | DATETIME(3) | 结束时间（完成/空账单/失败/可疑） |
 | `created_at` | TIMESTAMP(3) | 创建时间 |
 | `updated_at` | TIMESTAMP(3) | 更新时间 |
 
-索引：`UNIQUE(mch_no, pid, bill_type, bill_date, run_no)`、`KEY(state, next_retry_at)`、`KEY(mch_no, bill_date)`、`KEY(lock_owner, state)`。
+索引：`UNIQUE(mch_no, pid, bill_type, bill_date, run_no)`、`KEY(state, next_retry_at)`、`KEY(mch_no, bill_date)`。
 
 #### 3.2.3 `recon_bill_detail` — 账单明细
+批次、商户和平台订单号、交易类型、订单金额、商家实收金额、服务费、匹配结论
 
 | 字段 | 类型 | 中文注释 |
 |---|---|---|
@@ -216,6 +214,7 @@
 **为什么需要 `match_result=3`**：平台单边判定后写入标记，下次扫描不会再把它当候选，避免每天重复判定。
 
 #### 3.2.5 `recon_diff` — 差异工单
+平台商户号、渠道商户号、交易类型、渠道交易金额、平台交易金额、差异类型、工单处理状态
 
 | 字段 | 类型 | 中文注释 |
 |---|---|---|
@@ -340,6 +339,7 @@
 | 8 日报 | 10:30 | 汇总推送 | 只读 |
 
 ### 4.1 阶段 0：准备与建批次
+定时任务每天10点执行1次（支付宝9点前生成账单），查需要对账的商户，生成T-1的对账批次
 
 1. 调度触发，读 `recon_account`（`enabled=1`），得到商户、PID、下载用 appId。
 2. 账单日取 T-1；对每个账号 × 每个 `bill_type` 生成候选。
@@ -354,20 +354,28 @@
 **写表**：`batch` insert。唯一键冲突说明别的实例已建，忽略。
 **失败**：数据库异常 → 本轮结束，下一轮重来（无副作用）。
 
-### 4.2 阶段 1：抢占
-
+### 4.2 阶段 1：抢占与执行
+第二个定时任务，每分钟执行一次，用来抢占对账批次任务；先捞取出批次表中的未开始，或者下载中、解析中、匹配中（这几种都要抢占，因为如果这三状态执行出现问题，会把锁释放，然后等待下次重试）且达到next_retry_at（避免快速重试导致渠道接口限流）
+，然后获取批次号对应的分布式锁，抢到锁的，根据状态的不同进入后续流程
 > 本节出现的字段均属于 `recon_bill_batch`。
 
-**目标**：每个批次同一时刻只被一个实例执行；执行中崩溃的批次能被下一轮重新捡起。**状态只前进，不回退。**
+**目标**：同一个批次同一时刻只被一个实例执行；失败批次按 `next_retry_at` 重试；状态只前进，不回退。
+
+**锁**：Redisson，key 固定为 `recon:batch:{batchId}`。
+
+- `tryLock()` 不指定租期，由 watchdog 自动续期；
+- 任务结束、失败、异常，都在 `finally` 里 `unlock()`；
+- 抢不到锁说明别的实例在跑，跳过；
+- 不引入 `lock_owner`、`lock_time`、`lock_version`、`recover_count` 四个字段。
 
 **状态定义**
 
-| 状态 | 含义 | 能否被抢占 |
+| 状态 | 含义 | 能否被再次抢占 |
 |---|---|---|
 | 0 | 待处理 | 能 |
-| 1 | 下载中 | 锁过期后能 |
-| 2 | 解析中 | 锁过期后能 |
-| 3 | 匹配中 | 锁过期后能 |
+| 1 | 下载中 | 失败后 `next_retry_at` 到期可重试 |
+| 2 | 解析中 | 失败后 `next_retry_at` 到期可重试 |
+| 3 | 匹配中 | 失败后 `next_retry_at` 到期可重试 |
 | 4 | 完成 | 不能 |
 | 5 | 空账单 | 不能 |
 | 6 | 失败（终态） | 不能，人工 |
@@ -375,212 +383,17 @@
 
 **主流程（每 60 秒一轮，单轮最多 20 个批次）**
 
-**第 1 步：捞候选**
+1. 捞候选：`state=0`，或 `state ∈ (1,2,3)` 且 `next_retry_at` 为空或已到；按 `id` 升序取 20 条。
+2. 逐条执行 `tryLock("recon:batch:" + id)`，抢不到就跳过；抢到后 `retry_count+1`（执行次数）。
+3. 抢到后按状态分派：
 
-1. 条件：`recon_bill_batch.state=0`，或者 `recon_bill_batch.state ∈ (1,2,3)` 且锁过期（`recon_bill_batch.lock_time` 为空或早于 2 分钟前）。
-2. 同时满足 `next_retry_at` 为空或已到。
-3. 按 id 升序取 20 条；没有就结束本轮。
-
-**第 2 步：逐条抢锁**
-
-1. 候选查询把 `recon_bill_batch.id`（批次 ID）、`recon_bill_batch.state`（批次状态）、`recon_bill_batch.lock_version`（抢占代数）、`recon_bill_batch.lock_time`（心跳时间）、`recon_bill_batch.lock_owner`（持有者）、`recon_bill_batch.next_retry_at`（下次重试时间）一起读出来。
-2. 对每条执行 CAS（这一步就是抢占锁。**期望值 = 读到的 `recon_bill_batch.lock_version` 和读到的 `recon_bill_batch.state`**，值不等于期望就不更新：
-
-```sql
-UPDATE recon_bill_batch
-SET recover_count = recover_count
-      + IF(state IN (1,2,3) AND lock_owner IS NOT NULL, 1, 0), -- 崩溃接管次数 +1；主动失败不算
-    state         = IF(state = 0, 1, state),                    -- 0 待处理 -> 1 下载中；1/2/3 保持
-    lock_owner    = :me,                                        -- 持有者：主机:进程:启动时间:线程名
-    lock_time     = NOW(3),                                     -- 最后一次心跳时间
-    lock_version  = lock_version + 1,                           -- 抢占代数 +1，旧执行的写会失效
-    started_at    = IFNULL(started_at, NOW(3)),                 -- 首次开始时间，不覆盖
-    retry_count   = retry_count + 1,                            -- 已执行次数 +1
-    next_retry_at = NULL                                        -- 清空重试时间，本次已开始
-WHERE id = :id
-  AND lock_version = :expectedVersion                           -- CAS 期望值：候选查询读到的版本
-  AND (state = 0                                                -- 新建批次
-       OR (state IN (1,2,3)                                     -- 或接管执行中的批次
-           AND (lock_time IS NULL OR lock_time < NOW(3) - INTERVAL 2 MINUTE))) -- 且锁已过期
-  AND (next_retry_at IS NULL OR next_retry_at <= NOW(3));       -- 且到了重试时间
-```
-
-3. 影响行数 = 1：抢到，本次执行持有的版本是 `expectedVersion + 1`。= 0：被抢走、状态已推进、或没到重试时间，跳过。
-4. `recover_count` 必须放在 `lock_owner` 之前赋值——它要读旧的 `lock_owner`；MySQL 的 SET 从左到右执行，后面的表达式会读到新值。
-5. 抢到后如果 `recover_count ≥ 3`（接管次数超限），立刻 `UPDATE ... SET state=6 WHERE id=? AND lock_version=新版本`，告警，不执行。
-
-**第 3 步：执行（按状态分派）**
-
-| 状态 | 动作 | 成功时 |
+| 当前状态 | 动作 | 成功后 |
 |---|---|---|
-| 1 下载中 | 下载 → 校验 → 存 OSS | 一个 UPDATE 同时写文件信息和 `recon_bill_batch.state=2` |
-| 2 解析中 | 解压 → 解析 → 汇总校验 | 一个 UPDATE 同时写统计和 `recon_bill_batch.state=3` |
-| 3 匹配中 | 逐笔匹配 → 汇总 → 重复检测 | `recon_bill_batch.state=4` |
+| 0 待处理 | 条件更新 `state=1`，然后下载 | `state=2`（解析中） |
+| 1 下载中 | 下载 → 校验 → 存 OSS | `state=2` |
+| 2 解析中 | 解压 → 解析 → 汇总校验 | `state=3`（匹配中） |
+| 3 匹配中 | 匹配 → 汇总校验 → 重复检测 | `state=4`（完成） |
 
-两条补充规则：
-
-- 抢占 `recon_bill_batch.state=3` 时，先把该批明细的 `match_state` 归零，再重跑匹配。
-- 抢占 `recon_bill_batch.state=2` 时，不删明细，重新解析按 `(batch_id, row_hash)` 幂等插入。
-
-执行期间两件事：
-
-- **心跳**：worker 自己在循环里续期，每 500/1000 行或每 30 秒执行一次 `UPDATE ... SET lock_time=NOW(3) WHERE id=? AND lock_owner=?`。线程卡住就停止续期，2 分钟后可被接管。
-- **状态推进即心跳**：1→2、2→3、3→4 的 UPDATE 同时把 `lock_time` 刷成当前时间。否则一个超过 2 分钟的下载刚写完 `recon_bill_batch.state=2`，锁已经被判过期，立刻会被别人接管。
-- **写前校验**：单条更新直接带 `AND lock_version = 我的版本`；批量插入用短事务 `SELECT ... FOR UPDATE` 校验后再插。被接管后要么影响 0 行，要么回滚，旧执行立即停止。
-
-**第 4 步：失败处理（状态不变）**
-
-| 结果 | 状态 | 其他字段 | 锁 |
-|---|---|---|---|
-| 可重试失败 | 保持当前状态（1/2/3） | `error_code`/`error_msg`、`next_retry_at` | 清 |
-| 空账单 | 5 | `finished_at` | 清 |
-| 终态失败 | 6 | `error_*`、`finished_at` | 清 + 告警 |
-| 可疑（表头缺列、汇总不一致） | 7 | `error_msg` | 清 + 告警 |
-
-失败不改状态，只设重试时间。下一轮仍从 1/2/3 接管，继续同一阶段。
-
-**第 5 步：异常兜底**
-
-1. 未捕获异常 → 按“可重试失败”处理，不让异常冒到调度器。
-2. 收尾时数据库不可用 → 保持执行态，锁过期后下一轮接管。
-3. 进程崩溃 → 心跳停止 → 锁过期 → 下一轮接管，`recover_count+1`。
-4. 被接管后旧执行恢复 → 写前版本校验失败 → 立即停止。
-
-**第 6 步：本轮结束**
-
-记录本轮处理数、成功数、失败数、耗时。单轮只处理 20 个，避免一次跑太久。
-
-**接管时的竞态**
-
-- 抢占和状态推进都带 `lock_version`；接管时 `+1`，旧执行的写全部影响 0 行。
-- 批量插入在短事务里锁住批次行，接管方的 UPDATE 要等这个块提交；提交后版本变了，旧执行的下一块会立即停止。
-- 旧执行如果已经完成本阶段（比如刚把 `recon_bill_batch.state` 写成 2），抢占的 CAS 条件 `recon_bill_batch.state=1` 不成立，影响 0 行，接管放弃。A 的这次写也带 `lock_version`；它能成功，只是因为 B 还没提交。如果 B 先提交，A 的写会失败——谁先提交谁赢。
-- 接管先成功，旧执行的所有写（包括状态推进）失败，它自己停止。
-
-一句话：**不回退，只接管；状态只前进，写入带版本。**
-
----
-
-**选型：为什么用 DB 乐观锁，不用 Redisson**
-
-先看一个真实会发生的时序（Redisson 默认租期 30 秒，watchdog 每 10 秒续一次）：
-
-```text
-T+0     A 加锁，Redis key TTL=30s
-T+10    watchdog 续期，TTL 重置为 30s
-T+20    watchdog 续期，TTL 重置为 30s
-T+25    JVM 被冻住（pssuspend / 40 秒 STW GC），watchdog 线程一起停
-T+55    距最后一次续期 30 秒，Redis 删除 key
-T+56    B tryLock 成功，开始处理批次 1001
-T+90    JVM 恢复，A 的 watchdog 执行续期 Lua
-        GET 返回 nil ≠ uuid-A → 返回 0
-        Redisson 记录 "lock is not held by current thread"，停止续期，不重建 key
-T+90    A 的业务线程继续写
-```
-
-A 恢复后执行 `UPDATE ... SET state=?`：
-
-- B 的 UPDATE 早已提交，行锁在 COMMIT 时就释放了
-- A 拿到的是空闲行锁，数据库看到的是一个合法的新事务
-- 行锁只保证“两个事务不交错”，不保证“后写的不覆盖先写的”
-- 结果：A 把 B 写的状态覆盖掉
-
-**数据库行锁解决“同时”，解决不了“先后”。** 租约过期后旧持有者恢复仍会写，这是分布式锁的固有边界。
-
-所以写路径不能只靠“我持有锁”这个本地说法，必须让存储层能拒绝过期的写：
-
-- 批次上维护 `lock_version`
-- 每次抢占 `lock_version + 1`
-- 执行者记住自己抢到的版本号
-- 每次写都带 `WHERE lock_version = 我的版本`
-- 被接管后版本号变了，旧执行的写影响 0 行
-
-**资格必须落在被写的同一行上，才能和写操作一起原子判断。** Redis 里的锁状态在另一个系统，管不到这条 UPDATE。
-
-**为什么 DB 锁在分布式下成立**
-
-- 所有实例连同一个 MySQL 主库，主键 + 行锁保证同一行的 UPDATE 串行执行，只有一个能改成功。
-- 抢锁是一条短 UPDATE，不持有事务、不占连接。锁的“持有”靠 `lock_owner` / `lock_time` 两个字段，不靠数据库会话锁。
-- 过期判断用数据库的 `NOW(3)`，不用应用服务器时钟；多实例时钟不一致也不影响。
-- 接管时 `lock_version+1`，旧执行的写全部影响 0 行。
-- 每天几十次抢锁，没有争用。
-
-**什么时候不该用 DB 锁**：每秒成百上千次抢锁、锁和业务数据无关、数据库已经是瓶颈。那种场景用 Redis 或 ZooKeeper。
-
-**细节 1：锁的三个字段**
-
-| 字段 | 含义 | 谁写 | 什么时候 |
-|---|---|---|---|
-| `lock_owner` | 哪个实例的哪个线程在负责 | 抢占、停机 | 抢占写；终态清 |
-| `lock_time` | 最后一次心跳时间 | 抢占、worker 续期 | 抢占写；循环里刷；清锁置空 |
-| `lock_version` | 抢占代数 | 抢占 | 每次抢占 +1，不清零 |
-
-`lock_owner` 格式：`host:pid:启动时间:线程名`。
-
-线程名会被线程池复用，但心跳是按**批次 ID + owner** 更新的，新线程不会给旧批次续期。所以复用不影响正确性。
-
-`lock_owner` / `lock_time` 在三个地方变：抢占写、心跳刷、终态清；`lock_version` 只在抢占时 +1。
-
-**`lock_owner` 用于“谁在跑”和心跳定位，`lock_version` 用于“这次执行还算不算数”。** 前者是标识，后者是 fencing token。
-
-**统一说法**：锁过期 = `lock_time` 为空或早于 2 分钟前；抢到锁 = 锁过期且 CAS 成功。
-
-**细节 2：心跳**
-
-- 不搞独立心跳线程，由 worker 自己在循环里续期。
-- 每 500/1000 行、或每 30 秒执行一次：`UPDATE ... SET lock_time=NOW(3) WHERE id=? AND lock_owner=? AND state IN (1,2,3)`。
-- 按批次 ID 更新，不按 owner 批量更新。这样线程号被复用时，新线程不会给旧批次续期。
-- 线程卡住、死锁、被 kill → 停止续期 → 2 分钟后锁过期 → 被接管。
-- 优雅停机主动清锁，别的实例立刻能接。
-
-**细节 3：写路径怎么带版本**
-
-分两种情况。
-
-**单条更新：直接带版本条件，不需要事务。**
-
-```sql
-UPDATE recon_bill_detail d                     -- 账单明细表
-JOIN recon_bill_batch b ON b.id = d.batch_id   -- 关联批次，取当前抢占代数
-SET d.match_state = ?,                         -- 匹配结论：1 已匹配、2 金额不符、3 单号不符、6 本地无单、7 状态不符
-    d.matched_order_id = ?                     -- 匹配到的支付单号或退款单号
-WHERE d.id = ?                                 -- 明细行 ID
-  AND b.lock_version = :myVersion;             -- 抢占代数必须还是自己的，否则影响 0 行
-```
-
-**批量插入：短事务 + 锁批次行，最简单也最安全。**
-
-```sql
-START TRANSACTION;
-
-SELECT lock_owner,        -- 当前持有者：主机:进程:启动时间:线程名
-       lock_version       -- 当前抢占代数
-FROM recon_bill_batch
-WHERE id = ?              -- 批次 ID
-FOR UPDATE;               -- 锁住批次行，接管方要等这个事务提交
--- 不是自己的 owner/version → ROLLBACK，一行不插
-
-INSERT INTO recon_bill_detail (...) VALUES (...1000 行...);  -- 批量插入账单明细
-
-COMMIT;
-```
-
-- `FOR UPDATE` 锁住批次行，接管方的 UPDATE 必须等这个事务提交
-- 版本不对 → 回滚，什么都不写
-- 插入中途崩溃 → 事务回滚，不留半批
-- 1000 行插完就提交，行锁只持有几十毫秒
-
-**为什么批量插入不用 `WHERE EXISTS`**：`INSERT ... VALUES` 不能带 `WHERE`，套 `INSERT ... SELECT ... WHERE EXISTS` 又长又绕；短事务加锁更直接，而且崩溃时会回滚，连半批都不会留。
-
-**细节 4：状态与锁**
-
-| 状态 | 持锁 | 崩溃后谁处理 |
-|---|---|---|
-| 0 待处理 | 否 | 抢占直接拿 |
-| 1 下载中 | 是 | 锁过期后接管，重新下载 |
-| 2 解析中 | 是 | 锁过期后接管，重新解析（幂等插入） |
-| 3 匹配中 | 是 | 锁过期后接管，重置 `match_state` 后重跑 |
-| 4/5/6/7 | 否 | 人工 |
 
 ### 4.3 阶段 2：下载
 
@@ -589,8 +402,8 @@ COMMIT;
 1. 调账单下载地址接口（`bill_type=trade`，`bill_date`）。
 2. 按错误码分支（见 8.1）：
    - 空账单 → `recon_bill_batch.state=5`，结束
-   - 账单未生成 → 保持 `recon_bill_batch.state=1`，`next_retry_at=+30 分钟`，清锁
-   - 限流 → 保持 `recon_bill_batch.state=1`，`next_retry_at=+1 分钟`，清锁
+   - 账单未生成 → 保持 `recon_bill_batch.state=1`，`next_retry_at=+30 分钟`，释放锁
+   - 限流 → 保持 `recon_bill_batch.state=1`，`next_retry_at=+1 分钟`，释放锁
    - 配置错误 → `recon_bill_batch.state=6`（终态），直接告警
 3. 记录 `url_expire_at`（30 秒，留 5 秒余量），链接直接访问即可获取文件（30秒是发起，传输可以更久）
 4. 流式下载到临时文件，连接 5 秒、读取 20 秒。
@@ -599,7 +412,7 @@ COMMIT;
 7. 上传 OSS 或本地目录，写 `file_path`（存储路径）、`file_md5`（文件哈希）、`file_size`（字节数）。
 8. 一个 UPDATE 同时写文件信息和 `recon_bill_batch.state=2`（解析中）。
 
-**失败**：链接过期或网络错 → 回到第 1 步重取，最多 3 次；仍失败 → 保持 `recon_bill_batch.state=1` + 退避 + 清锁；超过重试上限 → `recon_bill_batch.state=6`。
+**失败**：链接过期或网络错 → 回到第 1 步重取，最多 3 次；仍失败 → 保持 `recon_bill_batch.state=1` + 退避 + 释放锁；超过重试上限 → `recon_bill_batch.state=6`。
 
 ### 4.4 阶段 3：解析
 解压缩、必需列校验、1000行一批进行插入（1000行的原因是压测算得，拿5万行数据压测（压缩前是1.4MB，解压缩后是4MB，数据来自于充电平台），做了500、1000、3000、5000、1万）
@@ -620,7 +433,7 @@ COMMIT;
 7. 写 `row_count`（明细总行数）、`trade_count`（支付行数）、`trade_amount`（支付金额合计）、`refund_count`（退款行数）、`refund_amount`（退款金额合计），统计来自解析结果，不和插入行数做恒等式校验。
 8. 解析和汇总校验都通过后，一个 UPDATE 同时写统计和 `recon_bill_batch.state=3`（匹配中）。
 
-**失败**：任何异常 → 保持 `recon_bill_batch.state=2`，写 `error`、`next_retry_at`、清锁；重解析时按 `(batch_id, row_hash)` 幂等插入，**不删明细**；超过上限 → `recon_bill_batch.state=6`。
+**失败**：任何异常 → 保持 `recon_bill_batch.state=2`，写 `error`、`next_retry_at`、释放锁；重解析时按 `(batch_id, row_hash)` 幂等插入，**不删明细**；超过上限 → `recon_bill_batch.state=6`。
 
 ### 4.5 阶段 4：校验
 
@@ -671,7 +484,7 @@ COMMIT;
 7. 重复检测：同渠道交易号多行；同平台单号对应多个交易号。
 8. `recon_bill_batch.state=4`（完成）。
 
-**失败**：单行异常记录到明细后继续；批次级异常 → 保持 `recon_bill_batch.state=3` + `next_retry_at` + 清锁；超过上限 → `recon_bill_batch.state=6`。
+**失败**：单行异常记录到明细后继续；批次级异常 → 保持 `recon_bill_batch.state=3` + `next_retry_at` + 释放锁；超过上限 → `recon_bill_batch.state=6`。
 
 ### 4.7 阶段 6：差异
 
@@ -777,7 +590,7 @@ ON DUPLICATE KEY UPDATE
                  │            └────────────── 失败：保持 2，设 next_retry
                  └─────────────────────────── 失败：保持 1，设 next_retry
 
-崩溃：1/2/3 锁过期 → 下一轮直接接管，状态不变，lock_version+1
+异常退出：1/2/3 锁过期 → 下一轮重新执行，状态不变
 终态：5 空账单    6 失败（人工）    7 可疑（人工）
 
 差异
@@ -789,7 +602,7 @@ ON DUPLICATE KEY UPDATE
 
 ### 4.11 事务边界
 
-- 解析：每 1,000 行一个短事务（`FOR UPDATE` 校验 + 插入 + 提交）；失败只回滚当前块，已提交的块保留，重解析按 `(batch_id, row_hash)` 幂等插入。
+- 解析：每 1,000 行一个短事务（批量插入 + 提交）；失败只回滚当前块，已提交的块保留，重解析按 `(batch_id, row_hash)` 幂等插入。
 - 匹配：单行事务（明细 + 标记），两者必须一致。
 - 差异：单条 upsert 事务；通知异步，不进事务。
 - 不做“整批一个大事务”：大文件会长时间持锁、undo 过大。
@@ -802,9 +615,9 @@ ON DUPLICATE KEY UPDATE
 | 链接过期 | 403/410 | 重取地址，最多 3 次 |
 | 文件损坏 | 解压失败 | 保持 `recon_bill_batch.state=2`，保留原文件 |
 | 表头缺列 | 校验失败 | `recon_bill_batch.state=7`，告警 |
-| 解析中断 | 进程挂 | 锁过期后接管 `recon_bill_batch.state=2`，重解析（幂等插入） |
-| 匹配中断 | 进程挂 | 锁过期后接管 `recon_bill_batch.state=3`，重置 `match_state` 后重跑 |
-| 恢复 3 次仍失败 | 毒批次 | 转 `recon_bill_batch.state=6`，人工介入 |
+| 解析中断 | 进程挂 | Redisson 锁过期后下一轮重新执行 `recon_bill_batch.state=2`，重解析（幂等插入） |
+| 匹配中断 | 进程挂 | Redisson 锁过期后下一轮重新执行 `recon_bill_batch.state=3`，重置 `match_state` 后重跑 |
+| 重试次数超限 | 毒批次 | 转 `recon_bill_batch.state=6`，人工介入 |
 | 匹配异常 | 单行报错 | 记录并继续 |
 | 通知失败 | 钉钉 500 | 重试，不阻塞 |
 | 人工重跑 | 点击重跑 | 新 `run_no`，旧批次保留 |
@@ -813,10 +626,10 @@ ON DUPLICATE KEY UPDATE
 
 通用规则：
 
-- 锁只在“有实例负责”时存在；所有转终态（4/5/6/7）的动作必须同时清 `lock_owner`、`lock_time`。
+- 批次锁由 Redisson 管理（`recon:batch:{batchId}`），不在表里存锁字段。
 - 所有更新都带条件（`WHERE id=? AND state=?`），不是无条件覆盖。
-- **所有写都校验 `lock_version`：状态推进、明细、标记、差异，一个不漏。**
-- **所有状态推进（1→2、2→3、3→4）同时刷新 `lock_time`，进度即心跳。**
+- 状态推进（1→2、2→3、3→4）用前置状态条件，防止重复推进。
+- 明细唯一键、覆盖标记和差异的 upsert 保证重跑幂等。
 - `updated_at` 由数据库维护，下表不列。
 
 **字段中文对照（下表所有字段都在这里）**
@@ -843,10 +656,6 @@ ON DUPLICATE KEY UPDATE
 | `error_msg` | 渠道错误描述 |
 | `retry_count` | 已执行次数 |
 | `next_retry_at` | 下次可重试时间 |
-| `lock_owner` | 持有者（实例+线程） |
-| `lock_time` | 最后一次心跳时间 |
-| `lock_version` | 抢占代数（fencing token） |
-| `recover_count` | 崩溃接管次数 |
 | `started_at` | 首次开始时间 |
 | `finished_at` | 结束时间 |
 | `batch_id` | 所属批次 ID |
@@ -917,27 +726,19 @@ ON DUPLICATE KEY UPDATE
 | 0 建批次 | batch | `mch_no`、`pid`、`bill_type`、`bill_date` | 账号配置 + T-1 |
 | 0 建批次 | batch | `run_no` | 1 |
 | 0 建批次 | batch | `state` | 0 |
-| 0 建批次 | batch | `retry_count`、`recover_count` | 0 |
+| 0 建批次 | batch | `retry_count` | 0 |
 | 0 建批次 | batch | `row_count`、`trade_count`、`trade_amount`、`refund_count`、`refund_amount` | 0 |
 | 1 抢占 | batch | `state` | `0→1`；1/2/3 保持原状态 |
-| 1 抢占 | batch | `lock_owner` | 实例标识 `host:pid:启动时间` |
-| 1 抢占 | batch | `lock_time` | `NOW(3)` |
 | 1 抢占 | batch | `started_at` | 仅首次（为空时写 `NOW(3)`） |
 | 1 抢占 | batch | `retry_count` | +1 |
 | 1 抢占 | batch | `next_retry_at` | NULL |
-| 1 抢占 | batch | `lock_version` | +1（本次执行持有的版本） |
-| 1 抢占 | batch | `recover_count` | 接管 1/2/3 且 `lock_owner` 非空时 +1 |
-| 心跳（每 30 秒或每批写入） | batch | `lock_time` | `NOW(3)`；条件 `id=? AND lock_owner=? AND state IN (1,2,3)` |
 | 1 下载成功 | batch | `state` | 2（解析中） |
 | 1 下载成功 | batch | `file_name`、`file_path`、`file_md5`、`file_size` | 文件信息 |
 | 1 下载成功 | batch | `url_expire_at` | `NOW(3)+25 秒` |
 | 1 下载成功 | batch | `error_code`、`error_msg` | 空串 |
 | 1 空账单 | batch | `state`、`error_code`、`finished_at` | 5 / `NO_BILL_DATA` / `NOW(3)` |
-| 1 空账单 | batch | `lock_owner`、`lock_time` | NULL |
 | 1 可重试失败 | batch | `state`、`error_code`、`error_msg`、`next_retry_at` | 保持 1 / 渠道错误 / 退避时间 |
-| 1 可重试失败 | batch | `lock_owner`、`lock_time` | NULL |
 | 1 终态失败 | batch | `state`、`error_code`、`error_msg`、`finished_at` | 6 / 渠道错误 / `NOW(3)` |
-| 1 终态失败 | batch | `lock_owner`、`lock_time` | NULL |
 | 2 解析 | detail | `batch_id`、`mch_no`、`pid`、`bill_date`、`row_no`、`channel_txn_no`、`platform_txn_no`、`channel_refund_no`、`origin_channel_txn_no`、`amount`、`receipt_amount`、`fee_amount`、`amount_raw`、`status_code`、`status_raw`、`trade_time`、`finish_time`、`row_hash`、`raw_json` | insert |
 | 2 解析 | detail | `txn_type` | 1 交易 / 2 退款 / 0 未知（来自账单业务类型列） |
 | 2 解析 | detail | `biz_type`、`biz_type_source` | 0 / 3（未知，等匹配回填） |
@@ -946,11 +747,8 @@ ON DUPLICATE KEY UPDATE
 | 2 解析成功 | batch | `state` | 3（匹配中） |
 | 2 失败 | detail | — | 不操作；重解析时按 `(batch_id, row_hash)` 幂等插入 |
 | 2 失败 | batch | `state`、`error_msg`、`next_retry_at` | 保持 2 / 6（超限） |
-| 2 失败 | batch | `lock_owner`、`lock_time` | NULL |
 | 2 可疑 | batch | `state`、`error_msg`、`finished_at` | 7 / 汇总不一致 / `NOW(3)` |
-| 2 可疑 | batch | `lock_owner`、`lock_time` | NULL |
 | 2 空 | batch | `state`、`finished_at` | 5 / `NOW(3)` |
-| 2 空 | batch | `lock_owner`、`lock_time` | NULL |
 | 3 匹配 | detail | `biz_type`、`biz_type_source` | 前缀推断结果 / 1 |
 | 3 匹配 | detail | `match_state`、`matched_order_id` | 判定结果 / 匹配到的单号 |
 | 3 匹配 | mark | `order_id`、`order_type`、`mch_no`、`pid`、`bill_date` | insert |
@@ -958,9 +756,7 @@ ON DUPLICATE KEY UPDATE
 | 3 匹配 | mark | `first_batch_id` | 仅 insert 时写 |
 | 3 匹配 | mark | `last_batch_id` | 每次 upsert 都写 |
 | 3 完成 | batch | `state`、`finished_at` | 4 / `NOW(3)` |
-| 3 完成 | batch | `lock_owner`、`lock_time` | NULL |
 | 3 失败 | batch | `state`、`error_msg`、`next_retry_at` | 保持 3 / 原因 / 退避时间 |
-| 3 失败 | batch | `lock_owner`、`lock_time` | NULL |
 | 5.5 平台单边 | mark | `order_id`、`order_type`、`mch_no`、`pid` | insert |
 | 5.5 平台单边 | mark | `match_result`、`first_batch_id`、`last_batch_id` | 3 / 0 / 0（0 表示非账单批次） |
 | 5.5 平台单边 | mark | `bill_date` | 平台单成功日 |
@@ -1069,18 +865,18 @@ ON DUPLICATE KEY UPDATE
 ### 7.2 重跑
 
 - 人工重跑：新建 `run_no + 1`（同一天第几次跑 +1），不改已完成批次。
-- 崩溃恢复：复用同一批次和 `run_no`，锁过期后由下一轮抢占直接接管，状态不回退。
+- 意外退出：复用同一批次和 `run_no`，Redisson 锁过期后下一轮重新执行，状态不回退。
 - 已下载不重下、已解析不重解，靠批次状态判断。
 - 差异跨批次复用，只更新 `last_batch_id`；同批次重试不累加 `occurrences`。
 - 解析逻辑、列名映射、文件版本变化时，必须新建 `run_no`。不能在原批次上重跑——旧行的 `row_hash` 可能和新行不同，会残留成重复数据。这也是“不删明细”方案的安全前提。
 
 ### 7.3 多实例
 
-批次表一条 CAS 抢占：`recon_bill_batch.state=0`，或 `recon_bill_batch.state ∈ (1,2,3)` 且锁过期；再加 `next_retry_at` 到期、影响行数为 1。执行中每 30 秒更新心跳；心跳停止的批次锁过期后由正常抢占直接接管，状态不变。
+每个批次用 Redisson 锁互斥：`redisson.getLock("recon:batch:" + batchId)`，`tryLock()` 成功的实例执行，失败的跳过。锁不写数据库，表里没有锁字段。
 
-每次抢占或回收都 `lock_version + 1`。执行者写数据时带上自己的版本号，被接管后版本不匹配，旧执行的写全部影响 0 行。
+状态推进带 `WHERE id=? AND state=?`；明细唯一键、覆盖标记和差异的 upsert 保证重跑幂等。
 
-**为什么不用分布式锁**：锁解决“谁执行”，唯一键解决“不重复”。锁会失效，唯一键不会。一个商户一条业务线，不值得为此引入 Redis 锁。
+并发很低，不做数据库版本号，不需要 fencing token。
 
 ### 7.4 退款并发（对账之外，但会影响对账结果）
 
@@ -1240,10 +1036,6 @@ ON DUPLICATE KEY UPDATE
 | `error_msg` | 渠道错误描述 |
 | `retry_count` | 已执行次数 |
 | `next_retry_at` | 下次可重试时间 |
-| `lock_owner` | 持有者（实例+线程） |
-| `lock_time` | 最后一次心跳时间 |
-| `lock_version` | 抢占代数（fencing token） |
-| `recover_count` | 崩溃接管次数 |
 | `started_at` | 首次开始时间 |
 | `finished_at` | 结束时间 |
 | `batch_id` | 所属批次 ID |
